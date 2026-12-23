@@ -321,6 +321,75 @@ def backup(paths):
 EDGE_TO_FF_ROOT = {"bookmark_bar": "toolbar", "other": "menu"}
 
 
+def run_sync(edge_bookmarks, firefox_db, skip_firefox_folders=None, dry_run=False):
+    """执行一次同步（可 dry-run），返回结构化报告 dict。"""
+    if skip_firefox_folders is None:
+        skip_firefox_folders = list(DEFAULT_SKIP_PREFIXES)
+
+    report = {"counts": {}, "to_ff": [], "to_edge": [], "skipped": [],
+              "backup": None, "error": None}
+
+    edge_doc, edge = read_edge(edge_bookmarks)
+    con, tmpdir = open_firefox_db(firefox_db)
+    try:
+        ff = read_firefox(con)
+        con.close()
+        report["counts"] = {"edge": len(edge), "firefox": len(ff)}
+
+        def ff_parent(con, root_name, names):
+            parent = ff_root_id(con, root_name)
+            for name in names:
+                parent = ff_ensure_folder(con, name, parent)
+            return parent
+
+        # Edge -> Firefox
+        for url, (root, names, title) in sorted(edge.items()):
+            if url in ff:
+                continue
+            ff_root = EDGE_TO_FF_ROOT.get(root)
+            if ff_root is None:
+                report["skipped"].append((url, f"未知 Edge 根 {root}"))
+                continue
+            report["to_ff"].append((url, title, ff_root, names))
+
+        # Firefox -> Edge
+        for url, (root, names, title) in sorted(ff.items()):
+            if url in edge:
+                continue
+            full = "/" + "/".join([root] + names)
+            if any(full.startswith(p) for p in skip_firefox_folders):
+                report["skipped"].append((url, "Firefox 默认书签，跳过"))
+                continue
+            edge_root = "bookmark_bar" if root == "toolbar" else "other"
+            report["to_edge"].append((url, title, edge_root, names))
+
+        if dry_run or not (report["to_ff"] or report["to_edge"]):
+            return report
+
+        dest = backup([edge_bookmarks, firefox_db])
+        report["backup"] = dest
+
+        con = sqlite3.connect(firefox_db)
+        try:
+            with con:
+                for url, title, ff_root, names in report["to_ff"]:
+                    ff_add_bookmark(con, url, title, ff_parent(con, ff_root, names))
+        finally:
+            con.close()
+
+        for url, title, edge_root, names in report["to_edge"]:
+            edge_add_bookmark(edge_doc, edge_root, names, title, url)
+
+        tmp_out = edge_bookmarks + ".tmp"
+        with open(tmp_out, "w", encoding="utf-8") as f:
+            json.dump(edge_doc, f, ensure_ascii=False, indent=3)
+            f.write("\n")
+        os.replace(tmp_out, edge_bookmarks)
+        return report
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 def main():
     ap = argparse.ArgumentParser(description="Edge / Firefox 书签双向增量合并")
     ap.add_argument("--edge-bookmarks", required=True, help="Edge 的 Bookmarks JSON 路径")
@@ -340,80 +409,28 @@ def main():
         print("    请先完全退出，避免写入被内存中的状态覆盖；或加 --force（风险自负）。")
         return 2
 
-    edge_doc, edge = read_edge(args.edge_bookmarks)
-    con, tmpdir = open_firefox_db(args.firefox_db)
-    try:
-        ff = read_firefox(con)
-        con.close()
+    rep = run_sync(args.edge_bookmarks, args.firefox_db,
+                   skip_firefox_folders=args.skip_firefox_folders,
+                   dry_run=args.dry_run)
 
-        def ff_parent(con, root_name, names):
-            parent = ff_root_id(con, root_name)
-            for name in names:
-                parent = ff_ensure_folder(con, name, parent)
-            return parent
+    print(f"Edge {rep['counts']['edge']} 条 / Firefox {rep['counts']['firefox']} 条")
+    print(f"Edge 独有（补进 Firefox）：{len(rep['to_ff'])}")
+    for url, title, _, _ in rep["to_ff"]:
+        print(f"  + {title} | {url}")
+    print(f"Firefox 独有（补进 Edge）：{len(rep['to_edge'])}")
+    for url, title, _, _ in rep["to_edge"]:
+        print(f"  + {title} | {url}")
+    if rep["skipped"]:
+        print(f"跳过：{len(rep['skipped'])}")
+        for url, why in rep["skipped"]:
+            print(f"  - {why} | {url}")
 
-        to_ff, to_edge, skipped = [], [], []
-
-        # Edge -> Firefox
-        for url, (root, names, title) in sorted(edge.items()):
-            if url in ff:
-                continue
-            ff_root = EDGE_TO_FF_ROOT.get(root)
-            if ff_root is None:
-                skipped.append((url, f"未知 Edge 根 {root}"))
-                continue
-            to_ff.append((url, title, ff_root, names))
-
-        # Firefox -> Edge
-        for url, (root, names, title) in sorted(ff.items()):
-            if url in edge:
-                continue
-            full = "/" + "/".join([root] + names)
-            if any(full.startswith(p) for p in args.skip_firefox_folders):
-                skipped.append((url, "Firefox 默认书签，跳过"))
-                continue
-            edge_root = "bookmark_bar" if root == "toolbar" else "other"
-            to_edge.append((url, title, edge_root, names))
-
-        print(f"Edge 独有（补进 Firefox）：{len(to_ff)}")
-        for url, title, _, _ in to_ff:
-            print(f"  + {title} | {url}")
-        print(f"Firefox 独有（补进 Edge）：{len(to_edge)}")
-        for url, title, _, _ in to_edge:
-            print(f"  + {title} | {url}")
-        if skipped:
-            print(f"跳过：{len(skipped)}")
-            for url, why in skipped:
-                print(f"  - {why} | {url}")
-
-        if args.dry_run or not (to_ff or to_edge):
-            print("dry-run / 无变化，不写入。")
-            return 0
-
-        dest = backup([args.edge_bookmarks, args.firefox_db])
-        print(f"已备份到 {dest}")
-
-        con = sqlite3.connect(args.firefox_db)
-        try:
-            with con:
-                for url, title, ff_root, names in to_ff:
-                    ff_add_bookmark(con, url, title, ff_parent(con, ff_root, names))
-        finally:
-            con.close()
-
-        for url, title, edge_root, names in to_edge:
-            edge_add_bookmark(edge_doc, edge_root, names, title, url)
-
-        tmp_out = args.edge_bookmarks + ".tmp"
-        with open(tmp_out, "w", encoding="utf-8") as f:
-            json.dump(edge_doc, f, ensure_ascii=False, indent=3)
-            f.write("\n")
-        os.replace(tmp_out, args.edge_bookmarks)
-
-        print(f"完成：Firefox +{len(to_ff)}，Edge +{len(to_edge)}")
-        return 0
-    finally:
-        shutil.rmtree(tmpdir, ignore_errors=True)
+    if rep["backup"]:
+        print(f"已备份到 {rep['backup']}")
+        print(f"完成：Firefox +{len(rep['to_ff'])}，Edge +{len(rep['to_edge'])}")
+    else:
+        print("dry-run / 无变化，不写入。")
+    return 0
 
 
 if __name__ == "__main__":

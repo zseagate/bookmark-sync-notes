@@ -3,3 +3,7 @@ bookmark_sync_backup_*/
 __pycache__/
 *.pyc
 .DS_Store
+
+# Web 管理界面（本机配置与日志）
+webapp/config.json
+webapp/server.log

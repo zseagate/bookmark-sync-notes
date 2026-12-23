@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>书签同步 · Web 管理</title>
+<style>
+  :root {
+    --bg: #1e1f24; --panel: #2a2c33; --line: #3a3d46;
+    --fg: #e8e9ee; --dim: #9aa0ad; --accent: #4da3ff;
+    --green: #3ecf8e; --red: #ff6b6b; --amber: #ffb454;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px; background: var(--bg); color: var(--fg);
+    font: 14px/1.6 "Noto Sans CJK SC", "Microsoft YaHei", system-ui, sans-serif;
+  }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  .sub { color: var(--dim); font-size: 12px; margin-bottom: 20px; word-break: break-all; }
+  .cards { display: flex; gap: 14px; flex-wrap: wrap; margin-bottom: 20px; }
+  .card {
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: 10px; padding: 14px 18px; min-width: 150px;
+  }
+  .card .k { color: var(--dim); font-size: 12px; }
+  .card .v { font-size: 22px; font-weight: 600; margin-top: 2px; }
+  .card .v.ok { color: var(--green); }
+  .card .v.warn { color: var(--amber); }
+  button {
+    background: var(--accent); color: #fff; border: 0; border-radius: 8px;
+    padding: 10px 22px; font-size: 15px; font-weight: 600; cursor: pointer;
+  }
+  button:disabled { opacity: .5; cursor: wait; }
+  .bar { display: flex; align-items: center; gap: 14px; margin-bottom: 20px; }
+  .status-line { font-size: 13px; color: var(--dim); }
+  .status-line.err { color: var(--red); }
+  .status-line.ok { color: var(--green); }
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 800px) { .cols { grid-template-columns: 1fr; } }
+  .panel {
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: 10px; padding: 14px 16px;
+  }
+  .panel h2 { font-size: 14px; margin: 0 0 10px; color: var(--dim); font-weight: 600; }
+  ul { margin: 0; padding: 0; list-style: none; max-height: 220px; overflow-y: auto; }
+  li {
+    padding: 4px 0; border-bottom: 1px dashed var(--line);
+    font-size: 13px; word-break: break-all;
+  }
+  li:last-child { border-bottom: 0; }
+  li .t { color: var(--fg); }
+  li .u { color: var(--dim); font-size: 12px; }
+  li.skip .t { color: var(--dim); }
+  .empty { color: var(--dim); font-size: 13px; padding: 6px 0; }
+  .log {
+    margin-top: 14px; background: #17181c; border: 1px solid var(--line);
+    border-radius: 10px; padding: 12px 14px; font: 12px/1.7 ui-monospace, monospace;
+    color: var(--dim); max-height: 200px; overflow-y: auto; white-space: pre-wrap;
+  }
+  .spin { display: inline-block; width: 14px; height: 14px; border: 2px solid #fff;
+    border-top-color: transparent; border-radius: 50%; animation: r .7s linear infinite; }
+  @keyframes r { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<h1>📚 Edge / Firefox 书签同步</h1>
+<div class="sub" id="paths">加载中…</div>
+<div class="sub" id="cfg"></div>
+
+<div class="cards">
+  <div class="card"><div class="k">Edge 书签</div><div class="v" id="c-edge">-</div></div>
+  <div class="card"><div class="k">Firefox 书签</div><div class="v" id="c-ff">-</div></div>
+  <div class="card"><div class="k">Edge → Firefox</div><div class="v" id="c-toff">-</div></div>
+  <div class="card"><div class="k">Firefox → Edge</div><div class="v" id="c-toedge">-</div></div>
+  <div class="card"><div class="k">浏览器进程</div><div class="v" id="c-proc">-</div></div>
+</div>
+
+<div class="bar">
+  <button id="sync">立即同步</button>
+  <span class="status-line" id="msg"></span>
+</div>
+
+<div class="cols">
+  <div class="panel">
+    <h2>待补入 Firefox（Edge 独有）</h2>
+    <ul id="list-ff"></ul>
+  </div>
+  <div class="panel">
+    <h2>待补入 Edge（Firefox 独有）</h2>
+    <ul id="list-edge"></ul>
+  </div>
+</div>
+
+<div class="panel">
+  <h2>跳过项</h2>
+  <ul id="list-skip"></ul>
+</div>
+
+<div class="log" id="log">…</div>
+
+<script>
+const $ = id => document.getElementById(id);
+
+function esc(s) {
+  return String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+}
+
+function render(s) {
+  $('c-edge').textContent = s.counts.edge;
+  $('c-ff').textContent = s.counts.firefox;
+  const a = $('c-toff'), b = $('c-toedge');
+  a.textContent = s.to_ff.length; b.textContent = s.to_edge.length;
+  a.className = 'v' + (s.to_ff.length ? ' warn' : ' ok');
+  b.className = 'v' + (s.to_edge.length ? ' warn' : ' ok');
+  const p = $('c-proc');
+  p.textContent = s.browsers_running.length ? s.browsers_running.join(' + ') : '未运行';
+  p.className = 'v' + (s.browsers_running.length ? ' warn' : ' ok');
+  $('paths').textContent = 'Edge: ' + s.edge_path + '　·　Firefox: ' + s.firefox_db;
+  loadCfg();
+
+  const fill = (el, items, cls) => {
+    el.innerHTML = items.length
+      ? items.map(i => `<li class="${cls}"><div class="t">${esc(i.title || i.why)}</div><div class="u">${esc(i.url)}</div></li>`).join('')
+      : '<div class="empty">无</div>';
+  };
+  fill($('list-ff'), s.to_ff, '');
+  fill($('list-edge'), s.to_edge, '');
+  fill($('list-skip'), s.skipped, 'skip');
+}
+
+async function refresh() {
+  try {
+    const r = await fetch('/api/status');
+    const s = await r.json();
+    if (s.ok) render(s);
+  } catch (e) { /* 服务器未启动时静默 */ }
+}
+
+async function sync() {
+  const btn = $('sync'), msg = $('msg');
+  btn.disabled = true;
+  msg.className = 'status-line';
+  msg.innerHTML = '<span class="spin"></span> 同步中：关闭浏览器 → 合并 → 校验 → 重启…';
+  try {
+    const r = await fetch('/api/sync', { method: 'POST' });
+    const s = await r.json();
+    if (s.ok) {
+      msg.className = 'status-line ok';
+      msg.textContent = '✓ 完成：' + (s.steps || []).join('；');
+    } else {
+      msg.className = 'status-line err';
+      msg.textContent = '✗ 失败：' + s.error;
+    }
+  } catch (e) {
+    msg.className = 'status-line err';
+    msg.textContent = '✗ 请求失败：' + e;
+  } finally {
+    btn.disabled = false;
+    refresh();
+    loadLog();
+  }
+}
+
+async function loadLog() {
+  try {
+    const r = await fetch('/api/log');
+    const s = await r.json();
+    $('log').textContent = (s.log || []).map(([t, m]) => `[${t}] ${m}`).join('\n') || '（暂无日志）';
+  } catch (e) { /* ignore */ }
+}
+
+async function loadCfg() {
+  try {
+    const s = await (await fetch('/api/config')).json();
+    if (!s.ok) return;
+    const cur = s.config.firefox_db;
+    $('cfg').innerHTML = 'Firefox profile：' + s.profiles.map(p =>
+      `<a href="#" data-db="${esc(p.db)}" style="color:${p.db === cur ? 'var(--green)' : 'var(--accent)'}">${esc(p.name)}</a>`
+    ).join('　·　') + (s.profiles.length > 1 ? '　（点击切换）' : '');
+    $('cfg').querySelectorAll('a').forEach(a => a.onclick = async e => {
+      e.preventDefault();
+      const r = await fetch('/api/config', {method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({firefox_db: a.dataset.db})});
+      if (r.ok) { refresh(); } else { alert('切换失败：' + (await r.json()).error); }
+    });
+  } catch (e) { /* ignore */ }
+}
+
+$('sync').onclick = sync;
+refresh();
+loadLog();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>

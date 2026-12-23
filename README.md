@@ -87,6 +87,10 @@ python3 scripts/bookmark_sync.py \
 ├── LICENSE
 ├── scripts/
 │   └── bookmark_sync.py      # 通用同步脚本（双向、幂等、自动备份）
+├── webapp/
+│   ├── server.py              # Web 管理界面（仅 127.0.0.1，手动一键同步）
+│   ├── index.html             # 管理页面
+│   └── start.sh               # 启动脚本（后台运行 + 打开页面）
 └── docs/
     └── pitfalls.md           # 10 个坑的详细复盘与代码
 ```
@@ -149,3 +153,16 @@ MIT
 - Exec 中直接带上 `--dry-run` / 真实参数的完整调用，双击后会在终端窗口里跑。
 
 > cron 与显示器的限制：终端类程序（如 Firefox）在无 DISPLAY 时直接跑脚本没问题，脚本只读与写库都是 headless-safe；但脚本在 Firefox 里**不会**做 UI 操作，纯库写入。
+
+### 3. Web 管理界面（手动可执行）
+
+`webapp/` 提供一个仅绑定 `127.0.0.1` 的管理页面：查看两边书签数、待同步差异，一键执行完整同步（关浏览器 → 同步 → 校验 → 重启浏览器）。
+
+```bash
+./webapp/start.sh        # 后台启动服务并自动打开 http://127.0.0.1:8787
+```
+
+- 桌面快捷方式：`~/Desktop/bookmark-sync-web.desktop`（双击即用）
+- 接口：`GET /api/status`（只读差异预览）、`POST /api/sync`（执行同步）、`GET /api/config` / `POST /api/config`（查看/切换 Firefox profile）
+- 首次启动自动生成 `webapp/config.json`（本机路径，已 gitignore）。注意 `installs.ini` 的 Default 会被 Firefox 改写，不可作为唯一依据，profile 以 config.json 为准，页面上也可切换。
+- 安全：只监听本机回环地址，无鉴权；**不要**改成 `0.0.0.0` 暴露到局域网。
